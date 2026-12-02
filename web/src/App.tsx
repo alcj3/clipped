@@ -14,6 +14,7 @@ const CATEGORY_NAMES = [
   'Frozen',
 ]
 const DEFAULT_CATEGORIES = ['Chicken', 'Beef & pork', 'Fish & seafood', 'Dairy', 'Alcohol']
+const SOURCE_ERROR = "Couldn't reach the flyer data (Flipp). Your settings are saved, so try Find deals again in a minute."
 const endDateFormatter = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' })
 
 type Deal = {
@@ -41,7 +42,8 @@ function readPreferences() {
   let zip = ''
   let categories = DEFAULT_CATEGORIES
   try {
-    zip = window.localStorage.getItem('clipped.zip') ?? ''
+    const savedZip = window.localStorage.getItem('clipped.zip') ?? ''
+    if (/^[0-9]{5}$/.test(savedZip)) zip = savedZip
     const saved = JSON.parse(window.localStorage.getItem('clipped.categories') ?? 'null')
     if (Array.isArray(saved)) {
       const known = saved.filter(
@@ -57,6 +59,11 @@ function readPreferences() {
 
 function formatPrice(price: number) {
   return `$${price.toFixed(2)}`
+}
+
+function formatEndDate(value: string) {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '' : endDateFormatter.format(date)
 }
 
 function priceParts(deal: Deal, includeSaleStory = true) {
@@ -90,10 +97,11 @@ function App() {
   const [initialPreferences] = useState(readPreferences)
   const [zip, setZip] = useState(initialPreferences.zip)
   const [categories, setCategories] = useState(initialPreferences.categories)
-  const [editing, setEditing] = useState(false)
+  const [editing, setEditing] = useState(!initialPreferences.zip)
   const [zipError, setZipError] = useState('')
   const [categoryError, setCategoryError] = useState('')
   const [status, setStatus] = useState<Status>('idle')
+  const [errorMessage, setErrorMessage] = useState(SOURCE_ERROR)
   const [stores, setStores] = useState<Store[]>([])
   const [lastQuery, setLastQuery] = useState<Query>({ zip: '', categories: [] })
   const [resultVersion, setResultVersion] = useState(0)
@@ -105,7 +113,7 @@ function App() {
 
   useEffect(() => {
     try {
-      window.localStorage.setItem('clipped.zip', zip)
+      if (/^[0-9]{5}$/.test(zip)) window.localStorage.setItem('clipped.zip', zip)
       window.localStorage.setItem('clipped.categories', JSON.stringify(categories))
     } catch {
       // Storage is a convenience, not a requirement for the current search.
@@ -166,6 +174,12 @@ function App() {
     requestController.current?.abort()
     const controller = new AbortController()
     requestController.current = controller
+    let timedOut = false
+    const timeout = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, 30000)
+    let errorMessage = SOURCE_ERROR
     setLastQuery({ zip: normalizedZip, categories: selected })
     setStores([])
     setStatus('loading')
@@ -174,20 +188,30 @@ function App() {
     const parameters = new URLSearchParams({ zip: normalizedZip, categories: selected.join(',') })
     try {
       const response = await fetch(`/api/deals?${parameters}`, { signal: controller.signal })
-      if (!response.ok) throw new Error('Flyer request failed')
+      if (!response.ok) {
+        if (response.status === 422 || response.status === 429) {
+          const data = (await response.json().catch(() => null)) as { detail?: unknown } | null
+          if (typeof data?.detail === 'string' && data.detail) errorMessage = data.detail
+        }
+        throw new Error('Flyer request failed')
+      }
       const data = (await response.json()) as { stores: Store[] }
       setStores(data.stores)
       setResultVersion((version) => version + 1)
       setStatus(data.stores.length > 0 ? 'success' : 'empty')
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return
+      if (requestController.current !== controller) return
+      if (error instanceof DOMException && error.name === 'AbortError' && !timedOut) return
+      setErrorMessage(errorMessage)
       setStatus('error')
     } finally {
+      window.clearTimeout(timeout)
       if (requestController.current === controller) requestController.current = null
     }
   }
 
   const flyerParts = selectedDeal ? priceParts(selectedDeal.deal, false) : null
+  const flyerEndDate = selectedDeal ? formatEndDate(selectedDeal.deal.valid_to) : ''
 
   return (
     <>
@@ -258,9 +282,7 @@ function App() {
           </div>
         )}
         {status === 'error' && (
-          <p className="source-error" role="alert">
-            Couldn't reach the flyer data (Flipp). Your settings are saved, so try Find deals again in a minute.
-          </p>
+          <p className="source-error" role="alert">{errorMessage}</p>
         )}
         {status === 'empty' && (
           <p className="no-results">
@@ -269,10 +291,10 @@ function App() {
         )}
         {status === 'success' && (
           <div className="stores" key={resultVersion}>
-            {stores.map((store) => (
-              <section className="store" key={store.name} aria-labelledby={`store-${store.name.replace(/[^a-z0-9]/gi, '-')}`}>
+            {stores.map((store, storeIndex) => (
+              <section className="store" key={store.name} aria-labelledby={`store-${storeIndex}`}>
                 <div className="store-heading">
-                  <h2 className="store-name" id={`store-${store.name.replace(/[^a-z0-9]/gi, '-')}`}>{store.name}</h2>
+                  <h2 className="store-name" id={`store-${storeIndex}`}>{store.name}</h2>
                   <span className="store-count">{store.count} {store.count === 1 ? 'deal' : 'deals'}</span>
                 </div>
                 {categoryGroups(store.deals).map(([category, deals]) => (
@@ -281,12 +303,12 @@ function App() {
                     <ul>
                       {deals.map((deal) => {
                         const parts = priceParts(deal)
+                        const endDate = formatEndDate(deal.valid_to)
                         return (
                           <li className="deal-row" key={deal.id}>
                             <button
                               className="deal-button"
                               type="button"
-                              aria-label={`View flyer for ${deal.name}`}
                               aria-haspopup="dialog"
                               onClick={(event) => openFlyer(deal, store.name, event.currentTarget)}
                             >
@@ -298,7 +320,7 @@ function App() {
                               <span className="deal-meta">
                                 {parts.suffix.trim() && <span>{parts.suffix.trim()}</span>}
                                 {deal.original_price !== null && <span>Was {formatPrice(deal.original_price)}</span>}
-                                <span>Ends {endDateFormatter.format(new Date(deal.valid_to))}</span>
+                                {endDate && <span>Ends {endDate}</span>}
                               </span>
                             </button>
                           </li>
@@ -335,7 +357,7 @@ function App() {
               <p className="flyer-original">Was {formatPrice(selectedDeal.deal.original_price)}</p>
             )}
             {selectedDeal.deal.sale_story && <p className="flyer-story">{selectedDeal.deal.sale_story}</p>}
-            <p className="flyer-end">Ends {endDateFormatter.format(new Date(selectedDeal.deal.valid_to))}</p>
+            {flyerEndDate && <p className="flyer-end">Ends {flyerEndDate}</p>}
             <button className="close-flyer" type="button" onClick={closeFlyer}>Close flyer</button>
             {selectedDeal.deal.image && !imageFailed ? (
               <img
