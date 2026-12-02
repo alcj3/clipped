@@ -221,16 +221,26 @@
   line-height: 1.15;
 }
 
-.deal-row {
+.deal-row + .deal-row {
+  border-top: 1px solid rgb(23 50 42 / 12%);
+}
+
+.deal-button {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 4px 16px;
+  width: 100%;
   padding-block: 12px;
+  border: 0;
   border-radius: 0;
+  color: inherit;
+  background: transparent;
+  text-align: left;
 }
 
-.deal-row + .deal-row {
-  border-top: 1px solid rgb(23 50 42 / 12%);
+.deal-button:hover,
+.deal-button:focus-visible {
+  background: rgb(23 50 42 / 4%);
 }
 
 .deal-name {
@@ -256,6 +266,90 @@
   gap: 4px 12px;
   color: var(--muted);
   font-size: 0.8125rem;
+}
+
+.flyer-dialog {
+  width: 640px;
+  max-width: calc(100% - 32px);
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: none;
+}
+
+.flyer-dialog::backdrop {
+  background: rgb(23 50 42 / 50%);
+}
+
+.flyer-content {
+  padding: 24px;
+  overflow-wrap: anywhere;
+}
+
+.flyer-name {
+  font-size: 1.375rem;
+  line-height: 1.15;
+}
+
+.flyer-store {
+  margin-top: 4px;
+  color: var(--muted);
+}
+
+.flyer-price {
+  margin-top: 16px;
+  color: var(--accent);
+  font-size: 1.125rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.flyer-unit {
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+.flyer-original,
+.flyer-story,
+.flyer-end {
+  margin-top: 8px;
+}
+
+.flyer-original,
+.flyer-end {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.close-flyer {
+  margin-top: 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--text);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface);
+  font-weight: 700;
+}
+
+.flyer-image,
+.flyer-image-fallback {
+  margin-top: 16px;
+}
+
+.flyer-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.flyer-image-fallback {
+  color: var(--muted);
 }
 
 @keyframes stores-arrive {
@@ -338,6 +432,10 @@
   }
 
   .store {
+    padding: 16px;
+  }
+
+  .flyer-content {
     padding: 16px;
   }
 
