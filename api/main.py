@@ -32,9 +32,10 @@ CACHE_MAX_ENTRIES = 2_000
 FLIPP_CALL_LIMIT = 300
 FLIPP_WINDOW_SECONDS = 10 * 60
 SEARCH_SECONDS = 20
+FLIPP_CALL_SECONDS = 15
 MAX_RESPONSE_BYTES = 5_000_000
 _cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
-_inflight: dict[tuple[str, str], Future] = {}
+_inflight: dict[tuple[str, str], tuple[float, Future]] = {}
 _call_times: deque[float] = deque()
 _reserved_calls = 0
 _cache_lock = Lock()
@@ -86,7 +87,7 @@ def _number(value: object) -> int | float | None:
 
 def _price_text(item: dict, price: int | float | None) -> str | None:
     try:
-        prefix = _text(item.get("pre_price_text"))
+        prefix = _text(item.get("pre_price_text"))[:40]
         amount = f"{price:.2f}" if price is not None else ""
         if price is not None:
             if prefix.endswith("$"):
@@ -99,8 +100,8 @@ def _price_text(item: dict, price: int | float | None) -> str | None:
                 amount = f"${amount}"
         elif prefix:
             amount = prefix
-        parts = [amount, _text(item.get("post_price_text")), _text(item.get("sale_story"))[:200]]
-        return " ".join(part for part in parts if part)
+        parts = [amount, _text(item.get("post_price_text"))[:40], _text(item.get("sale_story"))[:200]]
+        return " ".join(part for part in parts if part)[:300]
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -126,6 +127,10 @@ def build_stores(search_results: list[tuple[str, list[dict]]], now: datetime) ->
             name = _text(item.get("name"))[:200]
             if not isinstance(item_id, (str, int)) or isinstance(item_id, bool) or not store or not name:
                 continue
+            if isinstance(item_id, str) and len(item_id) > 100:
+                continue
+            if isinstance(item_id, int) and abs(item_id) >= 10**18:
+                continue
 
             raw_price = item.get("current_price")
             price = _number(raw_price)
@@ -133,10 +138,11 @@ def build_stores(search_results: list[tuple[str, list[dict]]], now: datetime) ->
                 continue
             if price is not None and price < 0:
                 continue
-            raw_original_price = item.get("original_price")
-            original_price = _number(raw_original_price)
-            if raw_original_price is not None and original_price is None:
-                continue
+            original_price = _number(item.get("original_price"))
+            if original_price is not None and (
+                original_price < 0 or price is None or original_price <= price
+            ):
+                original_price = None
 
             identity = (store, name, price)
             if item_id in seen_ids or identity in seen_deals:
@@ -156,7 +162,7 @@ def build_stores(search_results: list[tuple[str, list[dict]]], now: datetime) ->
                 "price_text": price_text,
                 "original_price": original_price,
                 "valid_to": valid_to.isoformat(),
-                "image": image if image.startswith("https://") else "",
+                "image": image if image.startswith("https://") and len(image) <= 2_000 else "",
                 "sale_story": _text(item.get("sale_story"))[:200],
             })
 
@@ -187,13 +193,28 @@ def _store_cache(key: tuple[str, str], items: list[dict]) -> None:
 
 
 def _request_keyword(zipcode: str, keyword: str) -> list[dict]:
+    deadline = time.monotonic() + FLIPP_CALL_SECONDS
     query = urlencode({"locale": "en-us", "postal_code": zipcode, "q": keyword})
     request = Request(
         f"{FLIPP_URL}?{query}",
         headers={"Accept": "application/json", "User-Agent": "clipped/1.0 (personal flyer search)"},
     )
+    payload = bytearray()
     with urlopen(request, timeout=10) as response:
-        payload = response.read(MAX_RESPONSE_BYTES + 1)
+        while len(payload) <= MAX_RESPONSE_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Flipp call exceeded its total time limit")
+            try:
+                response.fp.raw._sock.settimeout(min(10, remaining))
+            except AttributeError:
+                pass
+            chunk = response.read1(min(64 * 1024, MAX_RESPONSE_BYTES + 1 - len(payload)))
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Flipp call exceeded its total time limit")
+            if not chunk:
+                break
+            payload.extend(chunk)
     if len(payload) > MAX_RESPONSE_BYTES:
         raise ValueError("Flipp response was too large")
     data = json.loads(payload)
@@ -218,17 +239,19 @@ def _plan_fetches(zipcode: str, keywords: list[str]) -> tuple[dict[str, Future],
                 future = Future()
                 future.set_result(cached[1])
                 fetches[keyword] = future
-            elif key in _inflight:
-                fetches[keyword] = _inflight[key]
             else:
-                missing.append(keyword)
+                inflight = _inflight.get(key)
+                if inflight is not None and now - inflight[0] < SEARCH_SECONDS:
+                    fetches[keyword] = inflight[1]
+                else:
+                    missing.append(keyword)
 
         if len(_call_times) + _reserved_calls + len(missing) > FLIPP_CALL_LIMIT:
             raise HTTPException(status_code=429, detail="Too many searches right now. Try again in a few minutes.")
 
         for keyword in missing:
             future = Future()
-            _inflight[(zipcode, keyword)] = future
+            _inflight[(zipcode, keyword)] = (now, future)
             fetches[keyword] = future
             leaders.append(keyword)
         _reserved_calls += len(missing)
@@ -247,13 +270,15 @@ def _fetch_and_cache(zipcode: str, keyword: str, future: Future) -> None:
     except Exception as error:
         with _cache_lock:
             future.set_exception(error)
-            if _inflight.get(key) is future:
+            inflight = _inflight.get(key)
+            if inflight is not None and inflight[1] is future:
                 del _inflight[key]
     else:
         _store_cache(key, items)
         with _cache_lock:
             future.set_result(items)
-            if _inflight.get(key) is future:
+            inflight = _inflight.get(key)
+            if inflight is not None and inflight[1] is future:
                 del _inflight[key]
 
 
@@ -262,16 +287,9 @@ def _cancel_fetch(zipcode: str, keyword: str, future: Future) -> None:
 
     with _cache_lock:
         _reserved_calls -= 1
-        if _inflight.get((zipcode, keyword)) is future:
+        inflight = _inflight.get((zipcode, keyword))
+        if inflight is not None and inflight[1] is future:
             del _inflight[(zipcode, keyword)]
-        future.set_exception(TimeoutError("Flipp call cancelled"))
-
-
-def fetch_keyword(zipcode: str, keyword: str) -> list[dict]:
-    fetches, leaders = _plan_fetches(zipcode, [keyword])
-    if keyword in leaders:
-        _fetch_and_cache(zipcode, keyword, fetches[keyword])
-    return fetches[keyword].result()
 
 
 @app.get("/api/deals")
