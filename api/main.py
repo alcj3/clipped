@@ -109,6 +109,7 @@ def build_stores(search_results: list[tuple[str, list[dict]]], now: datetime) ->
             if item_id in seen_ids or identity in seen_deals:
                 continue
             price_text = _price_text(item, price)
+            image = _text(item.get("clean_image_url"))
             if price is None and not price_text:
                 continue
 
@@ -122,7 +123,8 @@ def build_stores(search_results: list[tuple[str, list[dict]]], now: datetime) ->
                 "price_text": price_text,
                 "original_price": _number(item.get("original_price")),
                 "valid_to": _text(item.get("valid_to")),
-                "image": _text(item.get("clean_image_url")),
+                "image": image if image.startswith("https://") else "",
+                "sale_story": _text(item.get("sale_story"))[:200],
             })
 
     stores = []

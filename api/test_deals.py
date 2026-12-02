@@ -53,6 +53,33 @@ class BuildStoresTest(unittest.TestCase):
         self.assertEqual(stores[0]["deals"][1]["price_text"], "2/$4.50 ea")
         self.assertEqual(stores[0]["deals"][1]["original_price"], 5.00)
 
+    def test_only_keeps_https_flyer_images(self):
+        results = [("Chicken", [
+            item(1, "Alpha Market", "HTTP image", 2.99, clean_image_url="http://example.com/deal.jpg"),
+            item(2, "Alpha Market", "Missing image", 2.99, clean_image_url=None),
+            item(3, "Alpha Market", "Secure image", 2.99),
+        ])]
+
+        deals = build_stores(results, NOW)["stores"][0]["deals"]
+        by_name = {deal["name"]: deal for deal in deals}
+
+        self.assertEqual(by_name["HTTP image"]["image"], "")
+        self.assertEqual(by_name["Missing image"]["image"], "")
+        self.assertEqual(by_name["Secure image"]["image"], "https://example.com/deal.jpg")
+
+    def test_strips_and_caps_sale_story(self):
+        results = [("Chicken", [
+            item(1, "Alpha Market", "Long story", 2.99, sale_story="  LIMIT 4 " + "x" * 220 + "  "),
+            item(2, "Alpha Market", "Missing story", 2.99),
+        ])]
+
+        deals = build_stores(results, NOW)["stores"][0]["deals"]
+        by_name = {deal["name"]: deal for deal in deals}
+
+        self.assertEqual(by_name["Long story"]["sale_story"], "LIMIT 4 " + "x" * 192)
+        self.assertEqual(len(by_name["Long story"]["sale_story"]), 200)
+        self.assertEqual(by_name["Missing story"]["sale_story"], "")
+
 
 class ValidationTest(unittest.TestCase):
     def test_accepts_known_categories_and_deduplicates_them(self):

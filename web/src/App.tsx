@@ -22,6 +22,7 @@ type Deal = {
   name: string
   price: number | null
   price_text: string
+  sale_story: string
   original_price: number | null
   valid_to: string
   image: string
@@ -58,15 +59,20 @@ function formatPrice(price: number) {
   return `$${price.toFixed(2)}`
 }
 
-function priceParts(deal: Deal) {
-  if (deal.price === null) return { amount: deal.price_text, prefix: '', suffix: '' }
+function priceParts(deal: Deal, includeSaleStory = true) {
+  let priceText = deal.price_text
+  if (!includeSaleStory && deal.sale_story) {
+    const storyPosition = priceText.lastIndexOf(deal.sale_story)
+    if (storyPosition !== -1) priceText = priceText.slice(0, storyPosition).trimEnd()
+  }
+  if (deal.price === null) return { amount: priceText, prefix: '', suffix: '' }
   const amount = formatPrice(deal.price)
-  const position = deal.price_text.indexOf(amount)
-  if (position === -1) return { amount, prefix: '', suffix: deal.price_text }
+  const position = priceText.indexOf(amount)
+  if (position === -1) return { amount, prefix: '', suffix: priceText }
   return {
     amount,
-    prefix: deal.price_text.slice(0, position),
-    suffix: deal.price_text.slice(position + amount.length),
+    prefix: priceText.slice(0, position),
+    suffix: priceText.slice(position + amount.length),
   }
 }
 
@@ -91,7 +97,11 @@ function App() {
   const [stores, setStores] = useState<Store[]>([])
   const [lastQuery, setLastQuery] = useState<Query>({ zip: '', categories: [] })
   const [resultVersion, setResultVersion] = useState(0)
+  const [selectedDeal, setSelectedDeal] = useState<{ deal: Deal; storeName: string } | null>(null)
+  const [imageFailed, setImageFailed] = useState(false)
   const requestController = useRef<AbortController | null>(null)
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const openerRef = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
     try {
@@ -104,6 +114,11 @@ function App() {
 
   useEffect(() => () => requestController.current?.abort(), [])
 
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (selectedDeal && dialog && !dialog.open) dialog.showModal()
+  }, [selectedDeal])
+
   function toggleCategory(category: string) {
     setCategories((current) =>
       current.includes(category) ? current.filter((name) => name !== category) : [...current, category],
@@ -114,6 +129,22 @@ function App() {
   function categoryOrder(category: string) {
     const index = CATEGORY_NAMES.indexOf(category)
     return index === -1 ? CATEGORY_NAMES.length : index
+  }
+
+  function openFlyer(deal: Deal, storeName: string, opener: HTMLButtonElement) {
+    openerRef.current = opener
+    setImageFailed(false)
+    setSelectedDeal({ deal, storeName })
+  }
+
+  function closeFlyer() {
+    dialogRef.current?.close()
+  }
+
+  function handleFlyerClose() {
+    setSelectedDeal(null)
+    openerRef.current?.focus()
+    openerRef.current = null
   }
 
   async function findDeals(event: FormEvent<HTMLFormElement>) {
@@ -155,6 +186,8 @@ function App() {
       if (requestController.current === controller) requestController.current = null
     }
   }
+
+  const flyerParts = selectedDeal ? priceParts(selectedDeal.deal, false) : null
 
   return (
     <>
@@ -250,16 +283,24 @@ function App() {
                         const parts = priceParts(deal)
                         return (
                           <li className="deal-row" key={deal.id}>
-                            <p className="deal-name">{deal.name}</p>
-                            <p className="deal-price">
-                              {parts.prefix && <span>{parts.prefix}</span>}
-                              <span>{parts.amount}</span>
-                            </p>
-                            <p className="deal-meta">
-                              {parts.suffix.trim() && <span>{parts.suffix.trim()}</span>}
-                              {deal.original_price !== null && <span>Was {formatPrice(deal.original_price)}</span>}
-                              <span>Ends {endDateFormatter.format(new Date(deal.valid_to))}</span>
-                            </p>
+                            <button
+                              className="deal-button"
+                              type="button"
+                              aria-label={`View flyer for ${deal.name}`}
+                              aria-haspopup="dialog"
+                              onClick={(event) => openFlyer(deal, store.name, event.currentTarget)}
+                            >
+                              <span className="deal-name">{deal.name}</span>
+                              <span className="deal-price">
+                                {parts.prefix && <span>{parts.prefix}</span>}
+                                <span>{parts.amount}</span>
+                              </span>
+                              <span className="deal-meta">
+                                {parts.suffix.trim() && <span>{parts.suffix.trim()}</span>}
+                                {deal.original_price !== null && <span>Was {formatPrice(deal.original_price)}</span>}
+                                <span>Ends {endDateFormatter.format(new Date(deal.valid_to))}</span>
+                              </span>
+                            </button>
                           </li>
                         )
                       })}
@@ -271,6 +312,45 @@ function App() {
           </div>
         )}
       </main>
+
+      <dialog
+        ref={dialogRef}
+        className="flyer-dialog"
+        aria-labelledby="flyer-title"
+        onClose={handleFlyerClose}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) closeFlyer()
+        }}
+      >
+        {selectedDeal && flyerParts && (
+          <div className="flyer-content">
+            <h2 className="flyer-name" id="flyer-title">{selectedDeal.deal.name}</h2>
+            <p className="flyer-store">{selectedDeal.storeName}</p>
+            <p className="flyer-price">
+              {flyerParts.prefix && <span>{flyerParts.prefix}</span>}
+              <span>{flyerParts.amount}</span>
+              {flyerParts.suffix.trim() && <span className="flyer-unit">{flyerParts.suffix.trim()}</span>}
+            </p>
+            {selectedDeal.deal.original_price !== null && (
+              <p className="flyer-original">Was {formatPrice(selectedDeal.deal.original_price)}</p>
+            )}
+            {selectedDeal.deal.sale_story && <p className="flyer-story">{selectedDeal.deal.sale_story}</p>}
+            <p className="flyer-end">Ends {endDateFormatter.format(new Date(selectedDeal.deal.valid_to))}</p>
+            <button className="close-flyer" type="button" onClick={closeFlyer}>Close flyer</button>
+            {selectedDeal.deal.image && !imageFailed ? (
+              <img
+                className="flyer-image"
+                src={selectedDeal.deal.image}
+                alt={selectedDeal.deal.name}
+                loading="lazy"
+                onError={() => setImageFailed(true)}
+              />
+            ) : (
+              <p className="flyer-image-fallback">No flyer image for this deal.</p>
+            )}
+          </div>
+        )}
+      </dialog>
     </>
   )
 }
