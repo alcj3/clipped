@@ -1,7 +1,7 @@
 import asyncio
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from threading import Barrier, Event
 from unittest.mock import patch
@@ -86,11 +86,13 @@ class BuildStoresTest(unittest.TestCase):
         self.assertEqual(stores[0]["deals"][1]["price_text"], "2/$4.50 ea")
         self.assertEqual(stores[0]["deals"][1]["original_price"], 5.00)
 
-    def test_only_keeps_https_flyer_images(self):
+    def test_only_keeps_bounded_https_flyer_images(self):
         results = [("Chicken", [
             item(1, "Alpha Market", "HTTP image", 2.99, clean_image_url="http://example.com/deal.jpg"),
             item(2, "Alpha Market", "Missing image", 2.99, clean_image_url=None),
             item(3, "Alpha Market", "Secure image", 2.99),
+            item(4, "Alpha Market", "Long image", 2.99,
+                 clean_image_url="https://example.com/" + "x" * 2_000),
         ])]
 
         deals = build_stores(results, NOW)["stores"][0]["deals"]
@@ -99,6 +101,7 @@ class BuildStoresTest(unittest.TestCase):
         self.assertEqual(by_name["HTTP image"]["image"], "")
         self.assertEqual(by_name["Missing image"]["image"], "")
         self.assertEqual(by_name["Secure image"]["image"], "https://example.com/deal.jpg")
+        self.assertEqual(by_name["Long image"]["image"], "")
 
     def test_strips_and_caps_sale_story(self):
         results = [("Chicken", [
@@ -161,6 +164,43 @@ class BuildStoresTest(unittest.TestCase):
         self.assertEqual(len(deal["sale_story"]), 200)
         self.assertTrue(deal["price_text"].endswith(story[:200]))
 
+    def test_price_text_parts_and_assembled_text_are_capped(self):
+        results = [("Chicken", [
+            item(1, "Alpha Market", "Long price parts", 2.99,
+                 pre_price_text="P" * 50, post_price_text="Q" * 50),
+            item(2, "Alpha Market", "Long assembled price", 1e300,
+                 pre_price_text="P" * 50, post_price_text="Q" * 50, sale_story="S" * 250),
+        ])]
+
+        deals = build_stores(results, NOW)["stores"][0]["deals"]
+        by_name = {deal["name"]: deal for deal in deals}
+
+        self.assertEqual(by_name["Long price parts"]["price_text"], "P" * 40 + " $2.99 " + "Q" * 40)
+        self.assertEqual(len(by_name["Long assembled price"]["price_text"]), 300)
+
+    def test_oversized_ids_are_dropped(self):
+        results = [("Chicken", [
+            item("x" * 101, "Alpha Market", "Long string id", 2.99),
+            item(10**18, "Alpha Market", "Long integer id", 2.99),
+            item("x" * 100, "Alpha Market", "Maximum string id", 2.99),
+            item(10**18 - 1, "Alpha Market", "Maximum integer id", 2.99),
+        ])]
+
+        deals = build_stores(results, NOW)["stores"][0]["deals"]
+
+        self.assertEqual({deal["name"] for deal in deals}, {"Maximum string id", "Maximum integer id"})
+
+    def test_original_price_must_be_finite_and_above_current_price(self):
+        for original_price in (-3, float("inf"), float("-inf"), float("nan"), 2.99, 2.00):
+            with self.subTest(original_price=original_price):
+                results = [("Chicken", [
+                    item(1, "Alpha Market", "Chicken", 2.99, original_price=original_price),
+                ])]
+
+                deal = build_stores(results, NOW)["stores"][0]["deals"][0]
+
+                self.assertIsNone(deal["original_price"])
+
 
 class FetchTest(unittest.TestCase):
     def setUp(self):
@@ -175,12 +215,12 @@ class FetchTest(unittest.TestCase):
             main._cache[("10001", f"keyword-{index}")] = (now, [])
 
         with patch.object(main, "_request_keyword", return_value=[]) as request:
-            self.assertEqual(main.fetch_keyword("10001", "new-keyword"), [])
+            self.assertEqual(get_deals(zipcode="10001", categories="Eggs"), {"stores": []})
 
-        request.assert_called_once_with("10001", "new-keyword")
+        request.assert_called_once_with("10001", "eggs")
         self.assertEqual(len(main._cache), main.CACHE_MAX_ENTRIES)
         self.assertNotIn(("10001", "keyword-0"), main._cache)
-        self.assertIn(("10001", "new-keyword"), main._cache)
+        self.assertIn(("10001", "eggs"), main._cache)
 
     def test_budget_answers_429_without_calling_flipp(self):
         main._call_times.extend([time.monotonic()] * main.FLIPP_CALL_LIMIT)
@@ -208,7 +248,7 @@ class FetchTest(unittest.TestCase):
 
         def fetch():
             barrier.wait()
-            return main.fetch_keyword("10001", "chicken")
+            return get_deals(zipcode="10001", categories="Eggs")
 
         with patch.object(main, "_request_keyword", side_effect=fake_request):
             with ThreadPoolExecutor(max_workers=2) as executor:
@@ -217,9 +257,108 @@ class FetchTest(unittest.TestCase):
                     self.assertTrue(started.wait(2))
                 finally:
                     release.set()
-                self.assertEqual([future.result(timeout=2) for future in futures], [[], []])
+                self.assertEqual([future.result(timeout=2) for future in futures], [{"stores": []}, {"stores": []}])
 
-        self.assertEqual(calls, [("10001", "chicken")])
+        self.assertEqual(calls, [("10001", "eggs")])
+
+    def test_trickling_flipp_call_times_out_and_next_search_is_fresh(self):
+        class Clock:
+            now = 0.0
+
+            def monotonic(self):
+                return self.now
+
+        class Response:
+            def __init__(self, chunks=()):
+                self.chunks = iter(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read1(self, size):
+                return next(self.chunks, b"")
+
+        clock = Clock()
+
+        class TricklingResponse(Response):
+            def read1(self, size):
+                clock.now += 6
+                return b"x"
+
+        responses = [TricklingResponse(), Response([b'{"items": []}'])]
+        with patch.object(main, "time", clock), patch.object(main, "urlopen", side_effect=responses) as request:
+            with self.assertRaises(HTTPException) as caught:
+                get_deals(zipcode="10001", categories="Eggs")
+            self.assertEqual(caught.exception.status_code, 502)
+
+            self.assertEqual(get_deals(zipcode="10001", categories="Eggs"), {"stores": []})
+
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(main._reserved_calls, 0)
+        self.assertNotIn(("10001", "eggs"), main._inflight)
+
+    def test_stale_inflight_entry_gets_a_fresh_budgeted_call(self):
+        class Clock:
+            now = 0.0
+
+            def monotonic(self):
+                return self.now
+
+        clock = Clock()
+        with patch.object(main, "time", clock):
+            old_fetches, old_leaders = main._plan_fetches("10001", ["eggs"])
+            clock.now = main.SEARCH_SECONDS
+            new_fetches, new_leaders = main._plan_fetches("10001", ["eggs"])
+
+        self.assertEqual(old_leaders, ["eggs"])
+        self.assertEqual(new_leaders, ["eggs"])
+        self.assertIsNot(new_fetches["eggs"], old_fetches["eggs"])
+        self.assertEqual(main._reserved_calls, 2)
+        main._cancel_fetch("10001", "eggs", old_fetches["eggs"])
+        main._cancel_fetch("10001", "eggs", new_fetches["eggs"])
+        self.assertEqual(main._reserved_calls, 0)
+
+    def test_deadline_releases_unstarted_budget_without_failing_shared_future(self):
+        class ManualExecutor:
+            def __init__(self, max_workers):
+                pass
+
+            def submit(self, function, *args):
+                return Future()
+
+            def shutdown(self, wait=False, cancel_futures=False):
+                pass
+
+        waiter = ThreadPoolExecutor(max_workers=1)
+        shared = []
+        followers = []
+
+        def reach_deadline(pending, **kwargs):
+            future = next(iter(pending))
+            shared.append(future)
+            followers.append(waiter.submit(future.result))
+            return set(), set()
+
+        try:
+            with patch.object(main, "ThreadPoolExecutor", ManualExecutor), patch.object(main, "wait", reach_deadline):
+                with self.assertRaises(HTTPException) as caught:
+                    get_deals(zipcode="10001", categories="Eggs")
+
+            self.assertEqual(caught.exception.status_code, 502)
+            self.assertEqual(main._reserved_calls, 0)
+            self.assertNotIn(("10001", "eggs"), main._inflight)
+            self.assertFalse(shared[0].done())
+            self.assertFalse(followers[0].done())
+            shared[0].set_result([])
+            self.assertEqual(followers[0].result(timeout=1), [])
+        finally:
+            for future in shared:
+                if not future.done():
+                    future.set_result([])
+            waiter.shutdown()
 
 
 class ValidationTest(unittest.TestCase):
