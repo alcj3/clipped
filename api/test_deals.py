@@ -1,7 +1,14 @@
+import asyncio
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from threading import Barrier, Event
+from unittest.mock import patch
 
 from fastapi import HTTPException
+
+import main
 from main import build_stores, get_deals, validate_search
 
 
@@ -25,6 +32,32 @@ def item(item_id, merchant, name, price, **changes):
     }
     raw.update(changes)
     return raw
+
+
+async def request_status(path):
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    await main.app({
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [],
+        "client": ("test", 123),
+        "server": ("test", 80),
+        "root_path": "",
+    }, receive, send)
+    return next(message["status"] for message in messages if message["type"] == "http.response.start")
 
 
 class BuildStoresTest(unittest.TestCase):
@@ -80,6 +113,114 @@ class BuildStoresTest(unittest.TestCase):
         self.assertEqual(len(by_name["Long story"]["sale_story"]), 200)
         self.assertEqual(by_name["Missing story"]["sale_story"], "")
 
+    def test_overflowing_date_and_price_drop_only_those_items(self):
+        results = [("Chicken", [
+            item(1, "Alpha Market", "Bad date", 2.99, valid_from="0001-01-01T00:00:00+05:00"),
+            item(2, "Alpha Market", "Good chicken", 2.99),
+            item(3, "Alpha Market", "Bad price", 10**400),
+        ])]
+
+        deals = build_stores(results, NOW)["stores"][0]["deals"]
+
+        self.assertEqual([deal["id"] for deal in deals], [2])
+
+    def test_week_date_is_returned_as_iso_datetime_with_offset(self):
+        results = [("Chicken", [item(1, "Alpha Market", "Chicken", 2.99, valid_to="2026-W52-7")])]
+
+        deal = build_stores(results, NOW)["stores"][0]["deals"][0]
+
+        self.assertEqual(deal["valid_to"], "2026-12-27T00:00:00+00:00")
+
+    def test_negative_price_is_dropped(self):
+        results = [("Chicken", [
+            item(1, "Alpha Market", "Negative price", -5),
+            item(2, "Alpha Market", "Good price", 2.99),
+        ])]
+
+        deals = build_stores(results, NOW)["stores"][0]["deals"]
+
+        self.assertEqual([deal["id"] for deal in deals], [2])
+
+    def test_dollar_prefix_is_not_duplicated(self):
+        results = [("Chicken", [item(1, "Alpha Market", "Chicken", 2.99, pre_price_text="$", post_price_text="")])]
+
+        deal = build_stores(results, NOW)["stores"][0]["deals"][0]
+
+        self.assertEqual(deal["price_text"], "$2.99")
+
+    def test_long_name_store_and_story_are_capped(self):
+        story = "LIMIT 4 " + "x" * 500
+        results = [("Chicken", [item(1, "S" * 250, "N" * 300, 2.99, sale_story=story)])]
+
+        store = build_stores(results, NOW)["stores"][0]
+        deal = store["deals"][0]
+
+        self.assertEqual(store["name"], "S" * 200)
+        self.assertEqual(deal["name"], "N" * 200)
+        self.assertEqual(deal["sale_story"], story[:200])
+        self.assertEqual(len(deal["sale_story"]), 200)
+        self.assertTrue(deal["price_text"].endswith(story[:200]))
+
+
+class FetchTest(unittest.TestCase):
+    def setUp(self):
+        main._cache.clear()
+        main._inflight.clear()
+        main._call_times.clear()
+        main._reserved_calls = 0
+
+    def test_cache_never_exceeds_its_cap(self):
+        now = time.monotonic()
+        for index in range(main.CACHE_MAX_ENTRIES):
+            main._cache[("10001", f"keyword-{index}")] = (now, [])
+
+        with patch.object(main, "_request_keyword", return_value=[]) as request:
+            self.assertEqual(main.fetch_keyword("10001", "new-keyword"), [])
+
+        request.assert_called_once_with("10001", "new-keyword")
+        self.assertEqual(len(main._cache), main.CACHE_MAX_ENTRIES)
+        self.assertNotIn(("10001", "keyword-0"), main._cache)
+        self.assertIn(("10001", "new-keyword"), main._cache)
+
+    def test_budget_answers_429_without_calling_flipp(self):
+        main._call_times.extend([time.monotonic()] * main.FLIPP_CALL_LIMIT)
+
+        with patch.object(main, "_request_keyword") as request:
+            with self.assertRaises(HTTPException) as caught:
+                get_deals(zipcode="10001", categories="Chicken")
+
+        self.assertEqual(caught.exception.status_code, 429)
+        self.assertEqual(caught.exception.detail, "Too many searches right now. Try again in a few minutes.")
+        request.assert_not_called()
+
+    def test_concurrent_fetches_of_one_key_make_one_call(self):
+        barrier = Barrier(2)
+        started = Event()
+        release = Event()
+        calls = []
+
+        def fake_request(zipcode, keyword):
+            calls.append((zipcode, keyword))
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError("test timed out waiting to release Flipp")
+            return []
+
+        def fetch():
+            barrier.wait()
+            return main.fetch_keyword("10001", "chicken")
+
+        with patch.object(main, "_request_keyword", side_effect=fake_request):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(fetch), executor.submit(fetch)]
+                try:
+                    self.assertTrue(started.wait(2))
+                finally:
+                    release.set()
+                self.assertEqual([future.result(timeout=2) for future in futures], [[], []])
+
+        self.assertEqual(calls, [("10001", "chicken")])
+
 
 class ValidationTest(unittest.TestCase):
     def test_accepts_known_categories_and_deduplicates_them(self):
@@ -96,6 +237,13 @@ class ValidationTest(unittest.TestCase):
             validate_search("10001", "Furniture")
         with self.assertRaisesRegex(ValueError, "Choose at least one category"):
             validate_search("10001", "")
+
+
+class DisabledRoutesTest(unittest.TestCase):
+    def test_docs_and_unused_categories_are_not_available(self):
+        for path in ("/docs", "/redoc", "/openapi.json", "/api/categories"):
+            with self.subTest(path=path):
+                self.assertEqual(asyncio.run(request_status(path)), 404)
 
 
 if __name__ == "__main__":
